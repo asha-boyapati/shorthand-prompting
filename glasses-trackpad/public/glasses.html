@@ -320,6 +320,32 @@
   .altbtn .n { color: var(--amber); margin-right: 7px; }
   #bubble .who { color: var(--amber); font-size: 10.5px; letter-spacing: 0.1em; text-transform: uppercase; display: block; margin-bottom: 2px; }
   #bubble.thinking { border-color: var(--border); color: var(--muted); }
+
+  /* webcam gesture tester (laptop-only testing) */
+  #gcam {
+    position: fixed; right: 16px; bottom: 16px; width: 240px; z-index: 50;
+    background: #070b11; border: 1px solid var(--border); border-radius: 14px;
+    overflow: hidden; display: none; box-shadow: 0 8px 30px rgba(0,0,0,0.6);
+  }
+  #gcam.show { display: block; }
+  #gcamhead {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 6px 10px; font-size: 10.5px; letter-spacing: 0.1em;
+    color: var(--muted); text-transform: uppercase; border-bottom: 1px solid var(--border);
+  }
+  #gcamx { cursor: pointer; font-size: 16px; line-height: 1; }
+  #gcambody { position: relative; width: 240px; height: 180px; background: #000; }
+  #gcamvid, #gcamoverlay {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    object-fit: cover; transform: scaleX(-1); /* mirror */
+  }
+  #gcamread {
+    position: absolute; left: 50%; bottom: 6px; transform: translateX(-50%);
+    font-size: 40px; line-height: 1; z-index: 2; text-shadow: 0 2px 10px rgba(0,0,0,0.9);
+  }
+  #gcamstatus { padding: 5px 10px; font-size: 11px; color: var(--muted); text-align: center; }
+  #gcamlegend { padding: 0 10px 8px; font-size: 11px; color: var(--muted); text-align: center; }
+  #gcam.fire { border-color: #4dffa0; box-shadow: 0 0 0 2px rgba(77,255,160,0.5), 0 8px 30px rgba(0,0,0,0.6); }
 </style>
 </head>
 <body>
@@ -343,9 +369,11 @@
   });
 </script>
 
-<div id="statusbar"><span class="dot"></span><span id="statustext">waiting for trackpad…</span><span style="color:var(--border);font-size:11px;">build 58</span>
+<div id="statusbar"><span class="dot"></span><span id="statustext">waiting for trackpad…</span><span style="color:var(--border);font-size:11px;">build 59</span>
   <button id="audioBtn" title="glasses audio"
     style="background:none;border:1px solid var(--border);border-radius:12px;color:var(--muted);cursor:pointer;font-size:13px;padding:2px 10px;">&#128266; on</button>
+  <button id="gcamBtn" title="test hand gestures with this laptop's webcam (or press G)"
+    style="background:none;border:1px solid var(--border);border-radius:12px;color:var(--muted);cursor:pointer;font-size:13px;padding:2px 10px;">&#128247; gestures</button>
 </div>
 
 <div id="hud">
@@ -356,6 +384,19 @@
   <div id="toast"></div>
   <div id="bubble"></div>
   <div id="chooser"></div>
+</div>
+
+<!-- webcam gesture tester: lets you drive the glasses with hand gestures from
+     the laptop alone (no phone). Small corner preview; press G to toggle. -->
+<div id="gcam">
+  <div id="gcamhead"><span>HAND GESTURES</span><span id="gcamx">&times;</span></div>
+  <div id="gcambody">
+    <video id="gcamvid" playsinline muted autoplay></video>
+    <canvas id="gcamoverlay"></canvas>
+    <div id="gcamread"></div>
+  </div>
+  <div id="gcamstatus">starting…</div>
+  <div id="gcamlegend">1·2·3 fingers = pick · &#128077; yes · &#128078; no</div>
 </div>
 
 <script>
@@ -2696,6 +2737,119 @@
     renderAudioBtn();
   });
   renderAudioBtn();
+
+  // --- webcam hand-gesture tester (laptop-only) --------------------------
+  // Runs the same MediaPipe hand detection on this laptop's webcam and drives
+  // doHandGesture() directly, so the whole thing can be demoed/tested without
+  // the phone. Toggle with the statusbar button or the G key.
+  const gcam = document.getElementById('gcam');
+  const gcamBtn = document.getElementById('gcamBtn');
+  const gcamVid = document.getElementById('gcamvid');
+  const gcamOverlay = document.getElementById('gcamoverlay');
+  const gcamRead = document.getElementById('gcamread');
+  const gcamStatus = document.getElementById('gcamstatus');
+  const gcamX = document.getElementById('gcamx');
+  const gctx = gcamOverlay.getContext('2d');
+  const GICONS = { one: '☝️', two: '✌️', three: '3️⃣', thumbs_up: '👍', thumbs_down: '👎' };
+  let gLandmarker = null, gStream = null, gRaf = 0, gActive = false, gLoading = false;
+
+  async function gEnsureModel() {
+    if (gLandmarker) return gLandmarker;
+    if (gLoading) return null;
+    gLoading = true;
+    gcamStatus.textContent = 'loading gesture model…';
+    try {
+      const vision = await import('/vendor/mediapipe/vision_bundle.mjs');
+      const fileset = await vision.FilesetResolver.forVisionTasks('/vendor/mediapipe/wasm');
+      const opts = (d) => ({ baseOptions: { modelAssetPath: '/vendor/mediapipe/hand_landmarker.task', delegate: d }, numHands: 1, runningMode: 'VIDEO' });
+      gLandmarker = await vision.HandLandmarker.createFromOptions(fileset, opts('GPU'))
+        .catch(() => vision.HandLandmarker.createFromOptions(fileset, opts('CPU')));
+    } catch (e) { gcamStatus.textContent = 'could not load gesture model'; gLandmarker = null; }
+    gLoading = false;
+    return gLandmarker;
+  }
+  const gdist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  function gClassify(lm) {
+    const wrist = lm[0];
+    const tip = [8, 12, 16, 20], pip = [6, 10, 14, 18];
+    const ext = tip.map((t, i) => gdist(lm[t], wrist) > gdist(lm[pip[i]], wrist) * 1.08);
+    const nExt = ext.filter(Boolean).length;
+    const thumbTip = lm[4];
+    const thumbExt = gdist(thumbTip, lm[5]) > gdist(lm[3], lm[5]) * 1.25;
+    const thumbUp = thumbTip.y < wrist.y - 0.08 && thumbTip.y < lm[5].y;
+    const thumbDown = thumbTip.y > wrist.y + 0.04 && thumbTip.y > lm[5].y;
+    if (nExt === 0 && thumbExt && thumbUp) return 'thumbs_up';
+    if (nExt === 0 && thumbExt && thumbDown) return 'thumbs_down';
+    if (nExt === 1 && ext[0]) return 'one';
+    if (nExt === 2 && ext[0] && ext[1]) return 'two';
+    if (nExt === 3 && ext[0] && ext[1] && ext[2]) return 'three';
+    return null;
+  }
+  let gStable = null, gCount = 0, gLast = null, gCooldown = 0;
+  function gOnGesture(g) {
+    const now = performance.now();
+    if (g === gStable) gCount++; else { gStable = g; gCount = 1; }
+    gcamRead.textContent = g ? (GICONS[g] || '') : '';
+    if (!g) { gLast = null; return; }
+    if (gCount === 6 && now >= gCooldown && g !== gLast) {
+      doHandGesture(g);                 // drive the glasses directly
+      gcam.classList.add('fire');
+      setTimeout(() => gcam.classList.remove('fire'), 260);
+      gLast = g; gCooldown = now + 1100;
+    }
+  }
+  function gDraw(lm) {
+    const w = gcamOverlay.width, h = gcamOverlay.height;
+    gctx.clearRect(0, 0, w, h);
+    if (!lm) return;
+    gctx.fillStyle = 'rgba(77,210,255,0.95)';
+    for (const p of lm) { gctx.beginPath(); gctx.arc(p.x * w, p.y * h, 4, 0, 7); gctx.fill(); }
+  }
+  function gLoop() {
+    if (!gActive) return;
+    if (gLandmarker && gcamVid.readyState >= 2) {
+      let res = null;
+      try { res = gLandmarker.detectForVideo(gcamVid, performance.now()); } catch {}
+      const lm = res && res.landmarks && res.landmarks[0];
+      if (gcamOverlay.width !== gcamVid.videoWidth && gcamVid.videoWidth) { gcamOverlay.width = gcamVid.videoWidth; gcamOverlay.height = gcamVid.videoHeight; }
+      gDraw(lm);
+      gOnGesture(lm ? gClassify(lm) : null);
+      if (!gLoading) gcamStatus.textContent = lm ? 'show a gesture' : 'point the webcam at your hand';
+    }
+    gRaf = requestAnimationFrame(gLoop);
+  }
+  async function gStart() {
+    if (gActive) return;
+    gcam.classList.add('show');
+    gcamBtn.style.color = 'var(--amber)';
+    gActive = true;
+    gcamStatus.textContent = 'starting camera…';
+    try {
+      gStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 640, height: 480 }, audio: false });
+      gcamVid.srcObject = gStream;
+      await gcamVid.play().catch(() => {});
+    } catch (e) { gcamStatus.textContent = 'camera blocked — allow access, then retry'; return; }
+    await gEnsureModel();
+    gStable = null; gCount = 0; gLast = null; gCooldown = 0;
+    gLoop();
+  }
+  function gStop() {
+    gActive = false;
+    cancelAnimationFrame(gRaf);
+    if (gStream) { gStream.getTracks().forEach((t) => t.stop()); gStream = null; }
+    gcamVid.srcObject = null;
+    gcam.classList.remove('show');
+    gcamBtn.style.color = '';
+  }
+  function gToggle() { gActive ? gStop() : gStart(); }
+  if (gcamBtn) gcamBtn.addEventListener('click', gToggle);
+  if (gcamX) gcamX.addEventListener('click', gStop);
+  document.addEventListener('keydown', (e) => {
+    if ((e.key === 'g' || e.key === 'G') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const t = e.target; if (t && /^(INPUT|TEXTAREA)$/.test(t.tagName)) return;
+      gToggle();
+    }
+  });
 
   render();
   renderCursor();
